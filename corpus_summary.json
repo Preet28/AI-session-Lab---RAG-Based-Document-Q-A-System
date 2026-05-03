@@ -1,0 +1,14 @@
+{
+  "total_chunks": 788,
+  "sources": [
+    "ipl_2025_wikipedia.pdf",
+    "https://en.wikipedia.org/wiki/Indian_Premier_League",
+    "https://en.wikipedia.org/wiki/2025_Indian_Premier_League",
+    "https://en.wikipedia.org/wiki/Royal_Challengers_Bengaluru"
+  ],
+  "types": [
+    "pdf",
+    "html"
+  ],
+  "vector_store_path": "C:\\MAIN\\AI workshop\\lab1_rag\\vector_store"
+}

@@ -1,0 +1,28 @@
+# ─── Lab 1 · RAG-Based Document Q&A System ───────────────────────────────────
+# Install all dependencies with:
+#   pip install -r requirements.txt
+
+# ── Document Parsing ──────────────────────────────────────────────────────────
+pymupdf==1.24.5               # PDF parsing (imported as fitz)
+beautifulsoup4==4.12.3        # HTML parsing
+requests==2.32.3              # HTTP fetching for HTML pages
+lxml==5.2.2                   # HTML parser backend for BeautifulSoup
+
+# ── Text Splitting & Embeddings ───────────────────────────────────────────────
+langchain==0.2.16
+langchain-community==0.2.16
+langchain-groq==0.1.9         # Groq LLM integration (free API)
+sentence-transformers==3.0.1  # all-MiniLM-L6-v2 embeddings (open-source, local)
+
+# ── Vector Store ──────────────────────────────────────────────────────────────
+faiss-cpu==1.8.0              # FAISS for Windows CPU (no GPU needed)
+
+# ── Evaluation ────────────────────────────────────────────────────────────────
+ragas==0.1.21                 # Faithfulness + Answer Relevancy metrics
+datasets==2.20.0              # Required by ragas internally
+
+# ── Utilities ─────────────────────────────────────────────────────────────────
+python-dotenv==1.0.1          # Load GROQ_API_KEY from .env file
+tqdm==4.66.4                  # Progress bars during ingestion
+pandas==2.2.2                 # Results display in evaluate step
+tabulate==0.9.0               # Pretty print eval results table

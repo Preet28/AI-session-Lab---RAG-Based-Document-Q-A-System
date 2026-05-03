@@ -1,0 +1,7 @@
+[
+  {"question": "Who won IPL 2025?", "ground_truth": "Royal Challengers Bengaluru (RCB) won IPL 2025.", "source_doc": "wikipedia_ipl_2025"},
+  {"question": "Why was IPL 2025 suspended in May?", "ground_truth": "IPL 2025 was suspended on May 9 due to the 2025 India-Pakistan military conflict.", "source_doc": "wikipedia_ipl_suspension"},
+  {"question": "When did IPL 2025 resume after suspension?", "ground_truth": "IPL 2025 resumed on May 17, 2025 after a temporary suspension.", "source_doc": "wikipedia_ipl_suspension"},
+  {"question": "How many teams participate in the IPL?", "ground_truth": "Ten teams participate in the Indian Premier League.", "source_doc": "wikipedia_ipl_general"},
+  {"question": "What is the format of IPL matches?", "ground_truth": "IPL matches are played in the Twenty20 (T20) format, where each team faces 20 overs.", "source_doc": "wikipedia_ipl_general"}
+]
