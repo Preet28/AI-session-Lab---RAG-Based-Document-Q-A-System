@@ -1,252 +1,412 @@
-# ─────────────────────────────────────────────────────────────────────────────
-# lab1_04_evaluate.py
-# Step 4: Evaluate answer quality with RAGAS metrics
-#
-# What this file does:
-#   1. Loads test_questions.json (10 ground truth Q&A pairs)
-#   2. Runs the full RAG chain on each question
-#   3. Scores results using 4 RAGAS metrics
-#   4. Prints a clean results table with pass/fail against targets
-#
-# RAGAS Metrics explained:
-#   - Faithfulness       : Does the answer stick to retrieved context only?
-#                          (detects hallucination) — no ground truth needed
-#   - Answer Relevancy   : Does the answer actually address the question?
-#                          — no ground truth needed
-#   - Context Recall     : Did retrieval find chunks that cover the answer?
-#                          — needs ground truth
-#   - Context Precision  : Are the retrieved chunks relevant? (no noise?)
-#                          — needs ground truth
-# ─────────────────────────────────────────────────────────────────────────────
+"""
+lab1_04_evaluate.py
 
-import os
+Step 4: RAG Evaluation using RAGAS
+
+This script demonstrates:
+1. Running the RAG pipeline on a test dataset
+2. Evaluating generated answers using RAGAS
+3. Measuring retrieval and grounding quality
+4. Saving evaluation results for analysis
+
+Metrics evaluated:
+    - Faithfulness
+    - Answer Relevancy
+    - Context Recall
+    - Context Precision
+
+Run AFTER:
+    lab1_01_ingest.py
+    lab1_02_retrieval.py
+    lab1_03_rag_chain.py
+"""
+
 import json
+import os
+
 import pandas as pd
+
 from dotenv import load_dotenv
 
-from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain_community.vectorstores import FAISS
-from langchain_groq import ChatGroq
-from langchain_community.chat_models import ChatOpenAI
-
 from datasets import Dataset
+
 from ragas import evaluate
 from ragas.metrics import (
-    faithfulness,
     answer_relevancy,
-    context_recall,
     context_precision,
+    context_recall,
+    faithfulness,
 )
 from ragas.run_config import RunConfig
 
-# Import chain builder from Step 3
+from langchain_community.embeddings import HuggingFaceEmbeddings
+from langchain_groq import ChatGroq
+
+# Reuse retrieval and RAG pipeline components
+from lab1_02_retrieval import retrieve
+
 from lab1_03_rag_chain import (
-    load_vectorstore,
-    load_llm,
     build_rag_chain,
-    format_docs,
+    load_llm,
+    load_vectorstore,
 )
+
+
+# =============================================================================
+# Environment Setup
+# =============================================================================
 
 load_dotenv()
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
-BASE_DIR       = os.path.dirname(os.path.abspath(__file__))
-TEST_QUESTIONS = os.path.join(BASE_DIR, "test_questions.json")
-RESULTS_CSV    = os.path.join(BASE_DIR, "eval_results.csv")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-# ── RAGAS score targets (from M7 teaching doc) ────────────────────────────────
+TEST_QUESTIONS_PATH = os.path.join(
+    BASE_DIR,
+    "test_questions.json"
+)
+
+RESULTS_CSV_PATH = os.path.join(
+    BASE_DIR,
+    "eval_results.csv"
+)
+
+
+# =============================================================================
+# Target Scores
+# =============================================================================
+
+"""
+These targets provide a simple benchmark for evaluating
+overall RAG system quality.
+"""
+
 TARGETS = {
-    "faithfulness":       0.85,                     # > 0.85 = good grounding
-    "answer_relevancy":   0.80,                     # > 0.80 = relevant answers
-    "context_recall":     0.75,                     # > 0.75 = retrieval covers answer
-    "context_precision":  0.70,                     # > 0.70 = low noise in retrieval
+    "faithfulness": 0.85,
+    "answer_relevancy": 0.80,
+    "context_recall": 0.75,
+    "context_precision": 0.70,
 }
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# Build evaluation dataset
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# Generate Answers on Evaluation Set
+# =============================================================================
 
-def run_rag_on_test_set(rag_chain, retriever, test_questions: list) -> dict:
+def run_rag_on_test_set(
+    rag_chain,
+    vectorstore,
+    test_questions
+):
     """
-    Runs the RAG pipeline on every test question and
-    collects all the data RAGAS needs to score.
+    Run the RAG pipeline on all evaluation questions.
 
-    RAGAS needs:
-        question         : the original question
-        answer           : what the RAG system answered
-        contexts         : list of retrieved chunk texts
-        ground_truth     : the correct answer (from test_questions.json)
+    For each question:
+        1. Retrieve supporting chunks
+        2. Generate an answer
+        3. Store context and ground truth
+
+    Returns:
+        Dictionary compatible with RAGAS Dataset format
     """
-    questions    = []
-    answers      = []
-    contexts     = []
+
+    questions = []
+    answers = []
+    contexts = []
     ground_truths = []
 
-    print(f"\n🔄 Running RAG on {len(test_questions)} test questions...\n")
+    print(
+        f"\nRunning evaluation on "
+        f"{len(test_questions)} questions...\n"
+    )
 
-    for i, item in enumerate(test_questions, start=1):
-        q  = item["question"]
-        gt = item["ground_truth"]
+    for index, item in enumerate(
+        test_questions,
+        start=1
+    ):
 
-        print(f"  [{i}/{len(test_questions)}] {q}")
+        question = item["question"]
+        ground_truth = item["ground_truth"]
 
-        # Retrieve chunks
-        retrieved = retriever.invoke(q)
-        chunk_texts = [doc.page_content for doc in retrieved]
+        print(
+            f"[{index}/{len(test_questions)}] "
+            f"{question}"
+        )
+
+        # Retrieve supporting chunks
+        retrieved_documents = retrieve(
+            question,
+            vectorstore,
+            k=6
+        )
+
+        retrieved_contexts = [
+            document.page_content
+            for document in retrieved_documents
+        ]
 
         # Generate answer
-        answer = rag_chain.invoke(q)
+        answer = rag_chain(question)
 
-        questions.append(q)
+        questions.append(question)
         answers.append(answer)
-        contexts.append(chunk_texts)
-        ground_truths.append(gt)
+        contexts.append(retrieved_contexts)
+        ground_truths.append(ground_truth)
 
-        print(f"          → Answer: {answer[:100]}...")
+        print(
+            f"Generated Answer: "
+            f"{answer[:100]}..."
+        )
 
     return {
-        "question":     questions,
-        "answer":       answers,
-        "contexts":     contexts,
+        "question": questions,
+        "answer": answers,
+        "contexts": contexts,
         "ground_truth": ground_truths,
     }
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# Run RAGAS evaluation
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# RAGAS Evaluation
+# =============================================================================
 
-def evaluate_with_ragas(eval_data: dict) -> pd.DataFrame:
+def evaluate_with_ragas(eval_data):
     """
-    Runs RAGAS evaluation on the collected Q&A data.
+    Evaluate generated responses using RAGAS.
 
-    RAGAS uses an LLM internally to judge answers.
-    We use Groq (free) for this as well.
+    Metrics:
+        Faithfulness:
+            Is the answer grounded in retrieved context?
+
+        Answer Relevancy:
+            Does the answer address the question?
+
+        Context Recall:
+            Was the necessary information retrieved?
+
+        Context Precision:
+            Was retrieved context mostly useful?
     """
-    print("\n📊 Running RAGAS evaluation...")
-    print("   ℹ️  RAGAS uses an LLM internally — this may take 2-3 minutes\n")
+
+    print("\nRunning RAGAS evaluation...")
+    print("This may take several minutes.\n")
 
     dataset = Dataset.from_dict(eval_data)
 
-    # RAGAS needs an LLM for judging — use Groq (free)
-    # It wraps it in OpenAI-compatible format
-    from ragas.llms import LangchainLLMWrapper
-    from ragas.embeddings import LangchainEmbeddingsWrapper
+    from ragas.embeddings import (
+        LangchainEmbeddingsWrapper
+    )
 
+    from ragas.llms import (
+        LangchainLLMWrapper
+    )
+
+    # LLM used internally by RAGAS for evaluation
     llm = ChatGroq(
         model="llama-3.3-70b-versatile",
         api_key=os.getenv("GROQ_API_KEY"),
         temperature=0
     )
+
+    # Embedding model used for semantic similarity
     embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2",
-        model_kwargs={"device": "cpu"},
-        encode_kwargs={"normalize_embeddings": True}
+        model_name="BAAI/bge-base-en-v1.5"
     )
 
-    ragas_llm        = LangchainLLMWrapper(llm)
-    ragas_embeddings = LangchainEmbeddingsWrapper(embeddings)
+    ragas_llm = LangchainLLMWrapper(llm)
+
+    ragas_embeddings = (
+        LangchainEmbeddingsWrapper(
+            embeddings
+        )
+    )
 
     results = evaluate(
         dataset=dataset,
-        metrics=[faithfulness, answer_relevancy],
+
+        metrics=[
+            faithfulness,
+            answer_relevancy,
+            context_recall,
+            context_precision
+        ],
+
         llm=ragas_llm,
         embeddings=ragas_embeddings,
-        raise_exceptions=False,    # don't crash on timeout
+
+        raise_exceptions=False,
+
         run_config=RunConfig(
-            max_retries=3,
-            max_wait=120,
-            timeout=120,
+            max_retries=5,
+            timeout=180,
+
+            # Important:
+            # Avoids parallel API overload and rate limits
+            max_workers=1
         )
-)
+    )
 
     return results.to_pandas()
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# Print results table
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# Display Evaluation Results
+# =============================================================================
 
-def print_results_table(df: pd.DataFrame) -> None:
+def print_results_table(results_dataframe):
     """
-    Prints a clean summary of RAGAS scores with pass/fail
-    against the target thresholds from M7.
+    Display evaluation summary and per-question metrics.
     """
-    print("\n" + "=" * 60)
-    print("  RAGAS EVALUATION RESULTS — IPL 2025 RAG System")
-    print("=" * 60)
 
-    metrics = ["faithfulness", "answer_relevancy",
-               "context_recall", "context_precision"]
+    print("\n" + "=" * 70)
+    print("RAGAS Evaluation Results")
+    print("=" * 70)
 
-    print(f"\n{'Metric':<25} {'Score':>8} {'Target':>8} {'Status':>8}")
-    print("─" * 55)
+    print(
+        f"\n{'Metric':<25}"
+        f"{'Score':>10}"
+        f"{'Target':>10}"
+        f"{'Status':>12}"
+    )
 
-    for metric in metrics:
-        if metric in df.columns:
-            score  = df[metric].mean()
-            target = TARGETS[metric]
-            status = "✅ PASS" if score >= target else "❌ FAIL"
-            print(f"{metric:<25} {score:>8.3f} {target:>8.2f} {status:>8}")
+    print("-" * 60)
 
-    print("─" * 55)
+    for metric_name in TARGETS:
 
-    # Per-question breakdown
-    print("\n📋 Per-question breakdown:")
-    print(f"\n{'#':<4} {'Question':<45} {'Faith':>6} {'Relev':>6}")
-    print("─" * 65)
+        if metric_name in results_dataframe.columns:
 
-    for i, row in df.iterrows():
-        q      = str(row.get("question", ""))[:43] + ".."
-        faith  = row.get("faithfulness", 0)
-        relev  = row.get("answer_relevancy", 0)
-        print(f"{i+1:<4} {q:<45} {faith:>6.2f} {relev:>6.2f}")
+            score = (
+                results_dataframe[metric_name]
+                .mean()
+            )
 
-    print("\n" + "=" * 60)
+            target = TARGETS[metric_name]
+
+            status = (
+                "PASS"
+                if score >= target
+                else "FAIL"
+            )
+
+            print(
+                f"{metric_name:<25}"
+                f"{score:>10.3f}"
+                f"{target:>10.2f}"
+                f"{status:>12}"
+            )
+
+    print("-" * 60)
+
+    print("\nPer-Question Breakdown:\n")
+
+    print(
+        f"{'#':<5}"
+        f"{'Question':<45}"
+        f"{'Faith':>10}"
+        f"{'Relev':>10}"
+    )
+
+    print("-" * 75)
+
+    for index, row in results_dataframe.iterrows():
+
+        question = (
+            str(row.get("question", ""))[:43]
+            + ".."
+        )
+
+        faithfulness_score = row.get(
+            "faithfulness",
+            0
+        )
+
+        relevancy_score = row.get(
+            "answer_relevancy",
+            0
+        )
+
+        print(
+            f"{index + 1:<5}"
+            f"{question:<45}"
+            f"{faithfulness_score:>10.2f}"
+            f"{relevancy_score:>10.2f}"
+        )
+
+    print("\n" + "=" * 70)
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# MAIN
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# Main
+# =============================================================================
 
 def main():
-    print("=" * 60)
-    print("  LAB 1 — Step 4: RAGAS Evaluation")
-    print("  IPL 2025 · RAG Document Q&A System")
-    print("=" * 60)
 
-    # ── Load test questions ───────────────────────────────────────────────────
-    if not os.path.exists(TEST_QUESTIONS):
-        print(f"❌ test_questions.json not found at {TEST_QUESTIONS}")
-        print("   Please create it from the lab instructions.")
+    print("=" * 70)
+    print("LAB 1 — Step 4: RAGAS Evaluation")
+    print("=" * 70)
+
+    if not os.path.exists(TEST_QUESTIONS_PATH):
+
+        print(
+            "Evaluation dataset not found: "
+            "test_questions.json"
+        )
+
         return
 
-    with open(TEST_QUESTIONS, "r", encoding="utf-8") as f:
-        test_questions = json.load(f)
-    print(f"\n✅ Loaded {len(test_questions)} test questions")
+    with open(
+        TEST_QUESTIONS_PATH,
+        "r",
+        encoding="utf-8"
+    ) as file:
 
-    # ── Load RAG components ───────────────────────────────────────────────────
-    print("⏳ Loading RAG components...")
-    vectorstore          = load_vectorstore()
-    llm                  = load_llm()
-    rag_chain, retriever = build_rag_chain(vectorstore, llm)
-    print("✅ RAG chain ready\n")
+        test_questions = json.load(file)
 
-    # ── Run RAG on test set ───────────────────────────────────────────────────
-    eval_data = run_rag_on_test_set(rag_chain, retriever, test_questions)
+    print(
+        f"\nLoaded "
+        f"{len(test_questions)} "
+        f"evaluation questions"
+    )
 
-    # ── Evaluate with RAGAS ───────────────────────────────────────────────────
-    results_df = evaluate_with_ragas(eval_data)
+    print("\nLoading system components...")
 
-    # ── Print results ─────────────────────────────────────────────────────────
-    print_results_table(results_df)
+    vectorstore = load_vectorstore()
 
-    # ── Save to CSV ───────────────────────────────────────────────────────────
-    results_df.to_csv(RESULTS_CSV, index=False)
-    print(f"\n💾 Detailed results saved to: eval_results.csv")
-    print("\n✅ Evaluation complete!")
-    print("👉 Final step: open lab1_demo.ipynb for the participant notebook")
+    llm = load_llm()
+
+    rag_chain = build_rag_chain(
+        vectorstore,
+        llm
+    )
+
+    print("Components loaded successfully\n")
+
+    # Run evaluation pipeline
+    evaluation_data = run_rag_on_test_set(
+        rag_chain,
+        vectorstore,
+        test_questions
+    )
+
+    # Compute RAGAS metrics
+    results_dataframe = evaluate_with_ragas(
+        evaluation_data
+    )
+
+    # Display results
+    print_results_table(results_dataframe)
+
+    # Save evaluation results
+    results_dataframe.to_csv(
+        RESULTS_CSV_PATH,
+        index=False
+    )
+
+    print(
+        f"\nEvaluation results saved to:\n"
+        f"{RESULTS_CSV_PATH}"
+    )
+
+    print("\nRAG evaluation completed successfully")
 
 
 if __name__ == "__main__":

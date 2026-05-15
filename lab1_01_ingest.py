@@ -1,311 +1,310 @@
-# ─────────────────────────────────────────────────────────────────────────────
-# lab1_01_ingest.py
-# Step 1: Load → Parse → Chunk → Embed → Index
-#
-# What this file does:
-#   1. Reads ipl_2025_wikipedia.pdf using PyMuPDF
-#   2. Fetches 4 IPL Wikipedia HTML pages using requests + BeautifulSoup
-#   3. Splits all text into chunks using RecursiveCharacterTextSplitter
-#   4. Generates embeddings using all-MiniLM-L6-v2 (free, runs locally)
-#   5. Saves a FAISS index to vector_store/ for use in later steps
-# ─────────────────────────────────────────────────────────────────────────────
-
-import os
 import json
-import fitz                                         # PyMuPDF — reads PDFs
+import os
+
 import requests
 from bs4 import BeautifulSoup
-from tqdm import tqdm
+# from tqdm import tqdm
 
+from langchain.schema import Document
 from langchain.text_splitter import RecursiveCharacterTextSplitter
+
+from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
-from langchain.schema import Document
 
-# ── Paths ─────────────────────────────────────────────────────────────────────
-BASE_DIR        = os.path.dirname(os.path.abspath(__file__))
-PDF_DIR         = os.path.join(BASE_DIR, "data", "pdfs")
-HTML_DIR        = os.path.join(BASE_DIR, "data", "html")
-VECTOR_STORE    = os.path.join(BASE_DIR, "vector_store")
 
-os.makedirs(HTML_DIR,     exist_ok=True)
-os.makedirs(VECTOR_STORE, exist_ok=True)
+# =============================================================================
+# Configuration
+# =============================================================================
 
-# ── HTML sources to fetch ─────────────────────────────────────────────────────
-HTML_SOURCES = [
-    {
-        "url":      "https://en.wikipedia.org/wiki/2025_Indian_Premier_League",
-        "name":     "ipl_2025_tournament",
-        "topic":    "IPL 2025 tournament results, winner, suspension, stats"
-    },
-    {
-        "url":      "https://en.wikipedia.org/wiki/Indian_Premier_League",
-        "name":     "ipl_general",
-        "topic":    "IPL general format, rules, history, teams"
-    },
-    {
-        "url":      "https://en.wikipedia.org/wiki/Royal_Challengers_Bengaluru",
-        "name":     "rcb_team",
-        "topic":    "Royal Challengers Bengaluru team page - IPL 2025 winners"
-    },
-    {
-        "url":      "https://en.wikipedia.org/wiki/2025_Indian_Premier_League",  
-        "name":     "ipl_2025_suspension",
-        "topic":    "IPL 2025 suspension due to India-Pakistan conflict"
-    },
-]
+PDF_PATH = "data/pdfs/ipl_2025_wikipedia.pdf"
 
-# ═════════════════════════════════════════════════════════════════════════════
-# STEP 1A — Parse PDF
-# ═════════════════════════════════════════════════════════════════════════════
+HTML_SOURCES = {
+    # "ipl_2025_tournament":
+    #     "https://en.wikipedia.org/wiki/2025_Indian_Premier_League",
 
-def parse_pdf(pdf_path: str) -> list[Document]:
+    "ipl_general":
+        "https://en.wikipedia.org/wiki/Indian_Premier_League",
+
+    "rcb_team":
+        "https://en.wikipedia.org/wiki/Royal_Challengers_Bangalore",
+
+    "ipl_2025_suspension":
+        "https://en.wikipedia.org/wiki/2025_Indian_Premier_League#Suspension",
+}
+
+VECTOR_DB_PATH = "vector_store"
+
+
+# =============================================================================
+# HTML Cleaning
+# =============================================================================
+
+def clean_html(html: str) -> str:
     """
-    Reads every page of the PDF and returns a list of LangChain Documents.
-    Each Document = one page, with metadata (source, page number, type).
+    Clean raw HTML content by removing noisy elements such as:
+    - scripts and styles
+    - navigation bars
+    - references/citations
+    - short irrelevant lines
+
+    Returns:
+        Cleaned plain text suitable for chunking and embedding.
     """
-    print(f"\n📄 Parsing PDF: {os.path.basename(pdf_path)}")
-    docs = []
 
-    pdf = fitz.open(pdf_path)                       # open the PDF file
-    for page_num in tqdm(range(len(pdf)), desc="   Pages"):
-        page = pdf[page_num]
-        text = page.get_text()                      # extract raw text from page
+    soup = BeautifulSoup(html, "html.parser")
 
-        if not text.strip():                        # skip empty/image-only pages
+    # Remove non-content HTML elements
+    for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+        tag.decompose()
+
+    # Remove citations and reference markers
+    for ref in soup.find_all(["sup", "cite"]):
+        ref.decompose()
+
+    # Extract visible text
+    text = soup.get_text(separator="\n")
+
+    cleaned_lines = []
+
+    for line in text.split("\n"):
+        line = line.strip()
+
+        # Skip extremely short/noisy lines
+        if len(line) < 30:
             continue
 
-        docs.append(Document(
-            page_content=text,
-            metadata={
-                "source":   os.path.basename(pdf_path),
-                "page":     page_num + 1,           # human-readable page number
-                "type":     "pdf",
-                "topic":    "IPL 2025 Wikipedia export"
-            }
-        ))
+        # Remove citation/archive metadata
+        if any(keyword in line for keyword in [
+            "Retrieved",
+            "Archived",
+            "ISBN",
+            "doi"
+        ]):
+            continue
 
-    pdf.close()
-    print(f"   ✅ Extracted {len(docs)} pages from PDF")
-    return docs
+        cleaned_lines.append(line)
+
+    return "\n".join(cleaned_lines)
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# STEP 1B — Fetch and Parse HTML pages
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# PDF Loading
+# =============================================================================
 
-def fetch_html(source: dict) -> Document | None:
+def load_pdf() -> list:
     """
-    Fetches one HTML page, strips navigation/scripts/styles,
-    and returns a LangChain Document with metadata.
+    Load PDF pages using PyPDFLoader.
+
+    Each page is converted into a LangChain Document object
+    with metadata for source tracking.
     """
-    url   = source["url"]
-    name  = source["name"]
-    topic = source["topic"]
 
-    try:
-        headers = {"User-Agent": "Mozilla/5.0"}     # avoid bot-blocking
-        response = requests.get(url, headers=headers, timeout=15)
-        response.raise_for_status()
+    print("\nParsing PDF documents...")
 
-        soup = BeautifulSoup(response.text, "lxml")
+    loader = PyPDFLoader(PDF_PATH)
+    pages = loader.load()
 
-        # Remove noisy elements that don't add knowledge
-        for tag in soup(["script", "style", "nav", "footer",
-                         "header", "table", "sup", ".references"]):
-            tag.decompose()
+    documents = []
 
-        # Get main content only (Wikipedia uses <div id="mw-content-text">)
-        main = soup.find("div", {"id": "mw-content-text"})
-        text = main.get_text(separator="\n") if main else soup.get_text(separator="\n")
+    for page_number, page in enumerate(pages, start=1):
 
-        # Clean up excessive whitespace
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
-        clean_text = "\n".join(lines)
-
-        # Save raw HTML locally for reference
-        html_path = os.path.join(HTML_DIR, f"{name}.html")
-        with open(html_path, "w", encoding="utf-8") as f:
-            f.write(response.text)
-
-        print(f"   ✅ {name} — {len(clean_text):,} characters fetched")
-
-        return Document(
-            page_content=clean_text,
-            metadata={
-                "source":   url,
-                "name":     name,
-                "type":     "html",
-                "topic":    topic
-            }
+        documents.append(
+            Document(
+                page_content=page.page_content,
+                metadata={
+                    "source": "ipl_2025_pdf",
+                    "type": "pdf",
+                    "page": page_number,
+                }
+            )
         )
 
-    except Exception as e:
-        print(f"   ❌ Failed to fetch {url}: {e}")
-        return None
+    print(f"Loaded {len(documents)} PDF pages")
+
+    return documents
 
 
-def parse_all_html(sources: list[dict]) -> list[Document]:
-    print(f"\n🌐 Fetching {len(sources)} HTML pages...")
-    docs = []
-    for source in sources:
-        doc = fetch_html(source)
-        if doc:
-            docs.append(doc)
-    print(f"   ✅ Successfully fetched {len(docs)}/{len(sources)} HTML pages")
-    return docs
+# =============================================================================
+# HTML Loading
+# =============================================================================
 
-
-# ═════════════════════════════════════════════════════════════════════════════
-# STEP 2 — Chunk documents
-# ═════════════════════════════════════════════════════════════════════════════
-
-def chunk_documents(docs: list[Document]) -> list[Document]:
+def load_html() -> list:
     """
-    Splits large documents into smaller overlapping chunks.
+    Fetch and clean HTML pages from configured URLs.
 
-    Why these settings?
-    - chunk_size=500:    Small enough that each chunk covers one topic/fact.
-                        Large enough to have meaningful context.
-    - chunk_overlap=100: 20% overlap ensures facts that span chunk boundaries
-                        are not lost — both neighbouring chunks contain them.
-    - separators:        Tries to split on paragraphs first, then sentences,
-                        then words — never mid-word.
+    Returns:
+        List of LangChain Document objects.
     """
-    print(f"\n✂️  Chunking {len(docs)} documents...")
+
+    print("\nFetching HTML pages...")
+
+    documents = []
+
+    for source_name, url in HTML_SOURCES.items():
+
+        try:
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/120.0 Safari/537.36"
+                )
+            }
+
+            response = requests.get(
+                url,
+                headers=headers,
+                timeout=10
+            )
+
+            response.raise_for_status()
+
+            cleaned_text = clean_html(response.text)
+
+            documents.append(
+                Document(
+                    page_content=cleaned_text,
+                    metadata={
+                        "source": source_name,
+                        "type": "html",
+                        "url": url,
+                    }
+                )
+            )
+
+            print(f"Loaded and cleaned: {source_name}")
+
+        except Exception as error:
+            print(f"Failed to fetch {source_name}: {error}")
+
+    print(f"Loaded {len(documents)} HTML documents")
+
+    return documents
+
+
+# =============================================================================
+# Document Chunking
+# =============================================================================
+
+def chunk_documents(documents: list) -> list:
+    """
+    Split large documents into smaller overlapping chunks.
+
+    RecursiveCharacterTextSplitter preserves semantic continuity
+    better than fixed-size splitting.
+
+    Returns:
+        List of chunked LangChain Document objects.
+    """
+
+    print("\nChunking documents...")
 
     splitter = RecursiveCharacterTextSplitter(
-        chunk_size=500,
-        chunk_overlap=100,
-        separators=["\n\n", "\n", ". ", " ", ""],   # priority order
-        length_function=len,
+        chunk_size=700,
+        chunk_overlap=150,
     )
 
-    chunks = splitter.split_documents(docs)
+    chunks = splitter.split_documents(documents)
 
-    # Add chunk index to metadata for traceability
-    for i, chunk in enumerate(chunks):
-        chunk.metadata["chunk_id"] = i
+    print(f"Created {len(chunks)} chunks")
 
-    print(f"   ✅ Created {len(chunks)} chunks from {len(docs)} documents")
-    print(f"   📊 Avg chunk size: {sum(len(c.page_content) for c in chunks) // len(chunks)} chars")
     return chunks
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# STEP 3 — Generate embeddings
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# Embedding Model
+# =============================================================================
 
-def load_embedding_model() -> HuggingFaceEmbeddings:
+def create_embeddings():
     """
-    Loads all-MiniLM-L6-v2 — a lightweight open-source sentence embedding model.
+    Load open-source embedding model.
 
-    Why this model?
-    - Completely free, runs locally (no API call, no cost)
-    - Downloads once (~90MB), cached automatically
-    - Fast: ~14,000 sentences/sec on CPU
-    - Strong semantic understanding for English text
-    - Perfect for RAG retrieval tasks
+    BGE embeddings provide strong semantic retrieval performance
+    for RAG pipelines.
     """
-    print("\n🤖 Loading embedding model (all-MiniLM-L6-v2)...")
-    print("   ℹ️  First run will download ~90MB — subsequent runs use cache")
+
+    print("\nLoading embedding model...")
 
     embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2",
-        model_kwargs={"device": "cpu"},             # use CPU (works on all machines)
-        encode_kwargs={"normalize_embeddings": True} # normalise for cosine similarity
+        model_name="BAAI/bge-base-en-v1.5"
     )
 
-    print("   ✅ Embedding model loaded successfully")
+    print("Embedding model loaded")
+
     return embeddings
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# STEP 4 — Build and save FAISS index
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# FAISS Vector Store
+# =============================================================================
 
-def build_faiss_index(chunks: list[Document],
-                      embeddings: HuggingFaceEmbeddings) -> FAISS:
+def build_vector_store(chunks: list, embeddings):
     """
-    Embeds all chunks and stores them in a FAISS index.
+    Create and persist FAISS vector index.
 
-    FAISS (Facebook AI Similarity Search):
-    - Stores all chunk embeddings as vectors in memory
-    - At query time: embeds the query → finds nearest vectors (cosine similarity)
-    - Returns the most semantically similar chunks to the query
+    FAISS enables efficient semantic similarity search
+    over embedded document chunks.
     """
-    print(f"\n📦 Building FAISS index for {len(chunks)} chunks...")
-    print("   ℹ️  This may take 1-2 minutes on first run...")
 
-    vectorstore = FAISS.from_documents(
-        documents=chunks,
-        embedding=embeddings
-    )
+    print("\nBuilding FAISS vector index...")
 
-    # Save index to disk so we don't re-embed every time
-    vectorstore.save_local(VECTOR_STORE)
-    print(f"   ✅ FAISS index saved to: {VECTOR_STORE}")
+    vectorstore = FAISS.from_documents(chunks, embeddings)
 
-    # Save a small corpus summary for reference
-    summary = {
-        "total_chunks":     len(chunks),
-        "sources":          list(set(c.metadata.get("source", "") for c in chunks)),
-        "types":            list(set(c.metadata.get("type", "") for c in chunks)),
-        "vector_store_path": VECTOR_STORE
-    }
-    summary_path = os.path.join(BASE_DIR, "corpus_summary.json")
-    with open(summary_path, "w") as f:
-        json.dump(summary, f, indent=2)
-    print(f"   📋 Corpus summary saved to: corpus_summary.json")
+    vectorstore.save_local(VECTOR_DB_PATH)
+
+    print(f"Vector store saved to: {VECTOR_DB_PATH}")
 
     return vectorstore
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# MAIN
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# Main Pipeline
+# =============================================================================
 
 def main():
-    print("=" * 60)
-    print("  LAB 1 — Step 1: Ingestion Pipeline")
-    print("  IPL 2025 · RAG Document Q&A System")
-    print("=" * 60)
 
-    # ── 1. Parse PDF ──────────────────────────────────────────────────────────
-    pdf_path = os.path.join(PDF_DIR, "ipl_2025_wikipedia.pdf")
+    print("=" * 70)
+    print("LAB 1 — Step 1: Document Ingestion Pipeline")
+    print("=" * 70)
 
-    if not os.path.exists(pdf_path):
-        print(f"\n❌ PDF not found at: {pdf_path}")
-        print("   Please download the Wikipedia IPL 2025 page as PDF")
-        print("   and place it in data/pdfs/ipl_2025_wikipedia.pdf")
-        return
+    # Load multi-format corpus
+    pdf_documents = load_pdf()
+    html_documents = load_html()
 
-    pdf_docs  = parse_pdf(pdf_path)
+    all_documents = pdf_documents + html_documents
 
-    # ── 2. Fetch HTML pages ───────────────────────────────────────────────────
-    html_docs = parse_all_html(HTML_SOURCES)
+    print(f"\nTotal documents loaded: {len(all_documents)}")
 
-    # ── 3. Combine all documents ──────────────────────────────────────────────
-    all_docs = pdf_docs + html_docs
-    print(f"\n📚 Total documents loaded: {len(all_docs)}")
-    print(f"   PDF pages : {len(pdf_docs)}")
-    print(f"   HTML pages: {len(html_docs)}")
+    # Chunk documents
+    chunks = chunk_documents(all_documents)
 
-    # ── 4. Chunk ──────────────────────────────────────────────────────────────
-    chunks = chunk_documents(all_docs)
+    # Display sample chunks for inspection/debugging
+    print("\nSample Chunks:\n")
 
-    # ── 5. Load embedding model ───────────────────────────────────────────────
-    embeddings = load_embedding_model()
+    for i in range(min(3, len(chunks))):
 
-    # ── 6. Build and save FAISS index ─────────────────────────────────────────
-    vectorstore = build_faiss_index(chunks, embeddings)
+        print("-" * 70)
+        print(chunks[i].page_content[:500])
+        print()
 
-    # ── Done ──────────────────────────────────────────────────────────────────
-    print("\n" + "=" * 60)
-    print("  ✅ Ingestion complete!")
-    print(f"  📦 {len(chunks)} chunks indexed and ready for retrieval")
-    print("  👉 Next step: run lab1_02_retrieval.py")
-    print("=" * 60)
+    # Generate embeddings
+    embeddings = create_embeddings()
+
+    # Build FAISS vector store
+    build_vector_store(chunks, embeddings)
+
+    # Save corpus statistics
+    summary = {
+        "total_documents": len(all_documents),
+        "total_chunks": len(chunks),
+    }
+
+    with open("corpus_summary.json", "w") as file:
+        json.dump(summary, file, indent=2)
+
+    print("\nIngestion pipeline completed successfully")
+    print("Next step: lab1_02_retrieval.py")
 
 
 if __name__ == "__main__":

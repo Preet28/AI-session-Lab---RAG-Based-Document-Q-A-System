@@ -1,19 +1,23 @@
 # Virtual environment
 .venv/
 
-# Environment variables (DO NOT PUSH KEYS)
+# Environment variables
 .env
 
 # Python cache
 __pycache__/
 *.pyc
 
-# Vector store (large + reproducible)
-vector_store/
+# Jupyter
+.ipynb_checkpoints/
 
-# Data files (optional, depends on your choice)
-data/pdfs/
-data/html/
+# Vector stores
+vector_store/
+chroma_store/
+
+# Evaluation outputs
+eval_results.csv
+corpus_summary.json
 
 # OS files
 .DS_Store

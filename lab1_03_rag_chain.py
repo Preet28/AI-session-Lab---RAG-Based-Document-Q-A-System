@@ -1,109 +1,133 @@
-# ─────────────────────────────────────────────────────────────────────────────
-# lab1_03_rag_chain.py
-# Step 3: Full RAG Pipeline — Retrieve + Generate with LangChain + Groq
-#
-# What this file does:
-#   1. Loads the FAISS index
-#   2. Retrieves relevant chunks for a user query
-#   3. Passes chunks + query to Groq LLM (Llama 3.3 70B — free)
-#   4. Forces grounded answers via system prompt
-#   5. Returns cited answers with source metadata
-#
-# Prerequisites:
-#   - Run lab1_01_ingest.py first
-#   - Create a .env file with: GROQ_API_KEY=your_key_here
-#   - Get free key at: https://console.groq.com (no credit card)
-# ─────────────────────────────────────────────────────────────────────────────
+"""
+lab1_03_rag_chain.py
+
+Step 3: Retrieval-Augmented Generation (RAG)
+
+This script demonstrates:
+1. Loading a FAISS vector store
+2. Retrieving relevant document chunks
+3. Constructing grounded prompts
+4. Generating answers using an LLM
+5. Returning source-aware responses
+
+Run AFTER:
+    lab1_01_ingest.py
+    lab1_02_retrieval.py
+"""
 
 import os
+
 from dotenv import load_dotenv
+
+from langchain.prompts import ChatPromptTemplate
 
 from langchain_community.embeddings import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
+
 from langchain_groq import ChatGroq
-from langchain.prompts import ChatPromptTemplate
-from langchain.schema.runnable import RunnablePassthrough
-from langchain.schema.output_parser import StrOutputParser
 
-load_dotenv()                                       # loads GROQ_API_KEY from .env
-
-# ── Paths ─────────────────────────────────────────────────────────────────────
-BASE_DIR     = os.path.dirname(os.path.abspath(__file__))
-VECTOR_STORE = os.path.join(BASE_DIR, "vector_store")
+# Reuse improved retrieval pipeline from Step 2
+from lab1_02_retrieval import retrieve
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# Load components
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# Environment Setup
+# =============================================================================
 
-def load_vectorstore() -> FAISS:
-    """Load FAISS index from disk."""
-    if not os.path.exists(VECTOR_STORE):
+load_dotenv()
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+VECTOR_STORE_PATH = os.path.join(
+    BASE_DIR,
+    "vector_store"
+)
+
+
+# =============================================================================
+# Load Vector Store
+# =============================================================================
+
+def load_vectorstore():
+    """
+    Load the FAISS vector store using the same embedding model
+    used during ingestion.
+
+    Consistent embeddings are critical for reliable retrieval.
+    """
+
+    if not os.path.exists(VECTOR_STORE_PATH):
         raise FileNotFoundError(
-            "❌ Vector store not found. Run lab1_01_ingest.py first."
+            "Vector store not found. "
+            "Run lab1_01_ingest.py first."
         )
+
     embeddings = HuggingFaceEmbeddings(
-        model_name="sentence-transformers/all-MiniLM-L6-v2",
-        model_kwargs={"device": "cpu"},
-        encode_kwargs={"normalize_embeddings": True}
+        model_name="BAAI/bge-base-en-v1.5"
     )
-    return FAISS.load_local(
-        VECTOR_STORE,
+
+    vectorstore = FAISS.load_local(
+        VECTOR_STORE_PATH,
         embeddings,
         allow_dangerous_deserialization=True
     )
 
+    return vectorstore
 
-def load_llm() -> ChatGroq:
+
+# =============================================================================
+# Load LLM
+# =============================================================================
+
+def load_llm():
     """
-    Load Groq LLM — Llama 3.3 70B.
+    Initialize Groq-hosted Llama model.
 
-    Why Groq?
-    - Completely free, no credit card required
-    - OpenAI-compatible API (easy LangChain integration)
-    - Llama 3.3 70B is a frontier-class open model
-    - Extremely fast inference (LPU hardware — 300+ tokens/sec)
-
-    Get your free API key at: https://console.groq.com
+    The model is accessed via API using the GROQ_API_KEY
+    stored inside the .env file.
     """
+
     api_key = os.getenv("GROQ_API_KEY")
+
     if not api_key:
         raise ValueError(
-            "❌ GROQ_API_KEY not found.\n"
-            "   Create a .env file in lab1_rag/ with:\n"
-            "   GROQ_API_KEY=your_key_here\n"
-            "   Get a free key at: https://console.groq.com"
+            "Missing GROQ_API_KEY in .env file"
         )
 
-    return ChatGroq(
+    llm = ChatGroq(
         model="llama-3.3-70b-versatile",
         api_key=api_key,
-        temperature=0,                              # 0 = deterministic, factual answers
+        temperature=0,
         max_tokens=512
     )
 
+    return llm
 
-# ═════════════════════════════════════════════════════════════════════════════
-# RAG Prompt
-# ═════════════════════════════════════════════════════════════════════════════
 
-# This is the most important part of any RAG system.
-# The system prompt forces the model to:
-#   1. Answer ONLY from retrieved context (no hallucination from training data)
-#   2. Cite the source document for every claim
-#   3. Admit when it doesn't know (instead of guessing)
-#
-# Without this prompt, the model may answer from its training data
-# even when the retrieved context contains the correct answer.
+# =============================================================================
+# Prompt Template
+# =============================================================================
 
-RAG_PROMPT_TEMPLATE = """You are an expert assistant for IPL 2025 cricket questions.
+"""
+Grounding is one of the most important concepts in RAG systems.
 
-Use ONLY the context provided below to answer the question.
-Do NOT use any knowledge from your training data.
-If the answer is not found in the context, respond with:
-"I don't have enough information in the provided documents to answer this."
+The prompt below explicitly instructs the model to:
+    - use only retrieved context
+    - avoid hallucinations
+    - provide citations
+"""
 
-For every fact you state, mention which source it came from.
+RAG_PROMPT_TEMPLATE = """
+You are an expert assistant for IPL 2025 cricket questions.
+
+Answer ONLY using the context below.
+
+Rules:
+1. Do NOT use outside knowledge
+2. If the answer is not present, say:
+   "I don't know based on the provided documents"
+3. Always cite sources using [Source X]
+4. Keep answers concise and factual
 
 CONTEXT:
 {context}
@@ -111,165 +135,269 @@ CONTEXT:
 QUESTION:
 {question}
 
-ANSWER (based only on the context above):"""
+ANSWER:
+"""
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# Build RAG chain
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# Document Formatting
+# =============================================================================
 
-def format_docs(docs) -> str:
+def format_documents(documents):
     """
-    Formats retrieved chunks into a single context string for the LLM.
-    Includes source metadata so the model can cite it.
-    """
-    formatted = []
-    for i, doc in enumerate(docs, start=1):
-        source = doc.metadata.get("name") or doc.metadata.get("source", "unknown")
-        dtype  = doc.metadata.get("type", "unknown")
-        page   = doc.metadata.get("page", "")
-        page_str = f" | Page {page}" if page else ""
+    Format retrieved documents into structured context blocks.
 
-        formatted.append(
-            f"[Source {i}: {source} ({dtype}{page_str})]\n"
-            f"{doc.page_content}"
+    Metadata such as source and page number are included
+    to support traceability and source citation.
+    """
+
+    formatted_documents = []
+
+    for index, document in enumerate(documents, start=1):
+
+        source = document.metadata.get(
+            "source",
+            "unknown"
         )
 
-    return "\n\n---\n\n".join(formatted)
+        document_type = document.metadata.get(
+            "type",
+            "unknown"
+        )
+
+        page = document.metadata.get(
+            "page",
+            ""
+        )
+
+        page_text = f" | Page {page}" if page else ""
+
+        formatted_documents.append(
+            f"[Source {index}: "
+            f"{source} ({document_type}{page_text})]\n"
+            f"{document.page_content}"
+        )
+
+    return "\n\n---\n\n".join(formatted_documents)
 
 
-def build_rag_chain(vectorstore: FAISS, llm: ChatGroq):
+# =============================================================================
+# Retrieval Wrapper
+# =============================================================================
+
+def custom_retrieve(query, vectorstore):
     """
-    Builds the full RAG chain using LangChain LCEL (pipe syntax).
+    Wrapper around the improved retrieval pipeline from Step 2.
 
-    Chain flow:
-        user query
-            │
-            ▼
-        retriever.invoke(query)   → top-4 relevant chunks
-            │
-            ▼
-        format_docs(chunks)       → formatted context string
-            │
-            ▼
-        ChatPromptTemplate        → system prompt + context + query
-            │
-            ▼
-        ChatGroq (Llama 3.3 70B)  → grounded answer
-            │
-            ▼
-        StrOutputParser           → plain text response
+    Retrieval includes:
+        1. FAISS semantic search
+        2. Cross-encoder reranking
+        3. Lightweight refinement
     """
-    retriever = vectorstore.as_retriever(
-        search_type="similarity",
-        search_kwargs={"k": 4}                      # retrieve top 4 chunks
+
+    return retrieve(
+        query,
+        vectorstore,
+        k=6
     )
 
-    prompt = ChatPromptTemplate.from_template(RAG_PROMPT_TEMPLATE)
 
-    # LCEL chain using pipe (|) operator
-    rag_chain = (
-        {
-            "context":  retriever | format_docs,    # retrieve → format
-            "question": RunnablePassthrough()        # pass query through unchanged
-        }
-        | prompt                                    # inject into prompt template
-        | llm                                       # send to Groq LLM
-        | StrOutputParser()                         # extract text from response
+# =============================================================================
+# Build RAG Pipeline
+# =============================================================================
+
+def build_rag_chain(vectorstore, llm):
+    """
+    Construct the RAG generation pipeline.
+
+    Pipeline flow:
+        User Query
+            ↓
+        Retrieve Context
+            ↓
+        Format Prompt
+            ↓
+        Generate Answer
+    """
+
+    prompt = ChatPromptTemplate.from_template(
+        RAG_PROMPT_TEMPLATE
     )
 
-    return rag_chain, retriever
+    def rag_pipeline(question):
+
+        # Retrieve relevant chunks
+        documents = custom_retrieve(
+            question,
+            vectorstore
+        )
+
+        # Convert chunks into prompt-ready context
+        context = format_documents(documents)
+
+        # Inject context and question into template
+        final_prompt = prompt.format(
+            context=context,
+            question=question
+        )
+
+        # Generate grounded response
+        response = llm.invoke(final_prompt)
+
+        return response.content
+
+    return rag_pipeline
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# Query function (with source display)
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# Question Answering Interface
+# =============================================================================
 
-def ask(rag_chain, retriever, question: str) -> dict:
+def ask_question(rag_chain, vectorstore, question):
     """
-    Ask a question through the full RAG pipeline.
-    Returns both the answer and the source chunks used.
-    """
-    # Get retrieved chunks (for display)
-    retrieved_chunks = retriever.invoke(question)
+    Run end-to-end RAG inference.
 
-    # Get LLM answer
-    answer = rag_chain.invoke(question)
+    Returns:
+        Question
+        Generated answer
+        Retrieved supporting documents
+    """
+
+    documents = custom_retrieve(
+        question,
+        vectorstore
+    )
+
+    answer = rag_chain(question)
 
     return {
-        "question":         question,
-        "answer":           answer,
-        "retrieved_chunks": retrieved_chunks
+        "question": question,
+        "answer": answer,
+        "documents": documents
     }
 
 
-def print_response(result: dict) -> None:
-    """Pretty-print a RAG response with sources."""
-    print("\n" + "═" * 60)
-    print(f"❓ Question: {result['question']}")
-    print("─" * 60)
-    print(f"💬 Answer:\n{result['answer']}")
-    print("─" * 60)
-    print("📚 Retrieved from:")
-    for i, chunk in enumerate(result["retrieved_chunks"], start=1):
-        source = chunk.metadata.get("name") or chunk.metadata.get("source", "unknown")
-        dtype  = chunk.metadata.get("type", "")
-        page   = chunk.metadata.get("page", "")
-        page_str = f" | p.{page}" if page else ""
-        print(f"   [{i}] {source} ({dtype}{page_str})")
-    print("═" * 60)
+# =============================================================================
+# Output Formatting
+# =============================================================================
+
+def print_response(result):
+    """
+    Display formatted RAG response with source references.
+    """
+
+    print("\n" + "=" * 70)
+
+    print(f"Question: {result['question']}")
+
+    print("-" * 70)
+
+    print("Answer:\n")
+    print(result["answer"])
+
+    print("-" * 70)
+
+    print("Retrieved Sources:")
+
+    for index, document in enumerate(
+        result["documents"],
+        start=1
+    ):
+
+        source = document.metadata.get(
+            "source",
+            "unknown"
+        )
+
+        page = document.metadata.get(
+            "page",
+            ""
+        )
+
+        print(f"[{index}] {source} (p.{page})")
+
+    print("=" * 70)
 
 
-# ═════════════════════════════════════════════════════════════════════════════
-# MAIN — Demo questions
-# ═════════════════════════════════════════════════════════════════════════════
+# =============================================================================
+# Main
+# =============================================================================
 
 def main():
-    print("=" * 60)
-    print("  LAB 1 — Step 3: RAG Chain (LangChain + Groq)")
-    print("  IPL 2025 · RAG Document Q&A System")
-    print("=" * 60)
 
-    # Load components
-    print("\n⏳ Loading components...")
+    print("=" * 70)
+    print("LAB 1 — Step 3: Retrieval-Augmented Generation")
+    print("=" * 70)
+
+    print("\nLoading system components...")
+
     vectorstore = load_vectorstore()
-    llm         = load_llm()
-    print("✅ All components loaded\n")
+    llm = load_llm()
 
-    # Build RAG chain
-    rag_chain, retriever = build_rag_chain(vectorstore, llm)
+    print("Components loaded successfully\n")
 
-    # ── Demo questions — model cannot answer these from training data ─────────
-    demo_questions = [
+    rag_chain = build_rag_chain(
+        vectorstore,
+        llm
+    )
+
+    sample_questions = [
         "Who won IPL 2025?",
-        "Why was IPL 2025 suspended in May 2025?",
+        "Why was IPL 2025 suspended?",
         "Who scored the most runs in IPL 2025?",
-        "Where was the IPL 2025 final played?",
-        "Who were the defending champions going into IPL 2025?",
+        "Where was the IPL 2025 final played?"
     ]
 
-    print("🏏 Running RAG pipeline on IPL 2025 questions...\n")
+    # Demonstration queries
+    for question in sample_questions:
 
-    for question in demo_questions:
-        result = ask(rag_chain, retriever, question)
+        result = ask_question(
+            rag_chain,
+            vectorstore,
+            question
+        )
+
         print_response(result)
 
-    # ── Interactive mode ──────────────────────────────────────────────────────
-    print("\n\n💬 Interactive Mode — Ask your own IPL 2025 questions!")
-    print("   Type 'quit' to exit\n")
+    # Interactive mode
+    print("\nInteractive Question Mode")
+    print("Type 'quit' or 'exit' to stop\n")
 
     while True:
-        user_q = input("Your question: ").strip()
-        if user_q.lower() in ("quit", "exit", "q"):
-            break
-        if not user_q:
-            continue
-        result = ask(rag_chain, retriever, user_q)
-        print_response(result)
 
-    print("\n✅ Step 3 complete!")
-    print("👉 Next step: run lab1_04_evaluate.py")
+        question = input("Your question: ")
+
+        if question.lower() in ["quit", "exit"]:
+            break
+
+        result = ask_question(
+            rag_chain,
+            vectorstore,
+            question
+        )
+
+        print_response(result)
 
 
 if __name__ == "__main__":
     main()
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
