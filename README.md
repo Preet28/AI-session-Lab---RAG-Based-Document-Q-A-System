@@ -178,13 +178,6 @@ python -m venv .venv
 .venv\Scripts\activate
 ```
 
-### macOS / Linux
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-```
-
 ---
 
 ## Step 2 — Install Dependencies
